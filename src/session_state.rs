@@ -1,22 +1,27 @@
 use crate::alert::Alert;
-use crate::error::{map_cb_result, map_result, Result};
+use crate::alpn::AlpnProtocols;
+use crate::bffi_ext::{raw_slice, ssl_state_string};
+use crate::error::{map_cb_result, Result};
 use crate::secret::{Secret, Secrets, SecretsBuilder};
 use crate::suite::CipherSuite;
-use crate::{retry, Error, HandshakeData, Level, QuicSsl, QuicVersion, SslError};
+use crate::{retry, Error, HandshakeData, Level, QuicSsl, QuicVersion, SessionCache, SslError};
 use btls::error::ErrorStack;
-use btls::ssl::{NameType, Ssl};
+use btls::ex_data::Index;
+use btls::ssl::{NameType, Ssl, SslRef};
 use btls_sys as bffi;
-use bytes::{Buf, BytesMut};
-use foreign_types_shared::ForeignType;
+use bytes::{Buf, Bytes, BytesMut};
+use foreign_types_shared::ForeignTypeRef;
 use quinn_proto::{
     crypto, transport_parameters::TransportParameters, ConnectionId, Side, TransportError,
+    TransportErrorCode,
 };
 use std::any::Any;
 use std::ffi::c_int;
 use std::io::Cursor;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::result::Result as StdResult;
-use std::slice;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use tracing::{error, trace, warn};
 
 pub(crate) static QUIC_METHOD: bffi::SSL_QUIC_METHOD = bffi::SSL_QUIC_METHOD {
@@ -27,67 +32,91 @@ pub(crate) static QUIC_METHOD: bffi::SSL_QUIC_METHOD = bffi::SSL_QUIC_METHOD {
     send_alert: Some(SessionState::send_alert_callback),
 };
 
-static SESSION_INDEX: LazyLock<c_int> = LazyLock::new(|| unsafe {
-    bffi::SSL_get_ex_new_index(0, std::ptr::null_mut(), std::ptr::null_mut(), None, None)
+static CALLBACK_INDEX: LazyLock<Index<Ssl, Arc<CallbackState>>> = LazyLock::new(|| {
+    Ssl::new_ex_index::<Arc<CallbackState>>().expect("failed allocating SSL ex_data index")
 });
 
-pub(crate) struct SessionState {
-    pub(crate) ssl: Ssl,
-    pub(crate) version: QuicVersion,
+#[inline]
+pub(crate) unsafe fn callback_state(ssl: *const bffi::SSL) -> Option<Arc<CallbackState>> {
+    if ssl.is_null() {
+        return None;
+    }
+    let ssl_ref = unsafe { SslRef::from_ptr(ssl as *mut bffi::SSL) };
+    ssl_ref.ex_data(*CALLBACK_INDEX).cloned()
+}
 
-    /// Indicates that early data was rejected in the last call to [Self::read_handshake].
-    pub(crate) early_data_rejected: bool,
+pub(crate) struct ClientCallbacks {
+    pub(crate) server_name: Bytes,
+    pub(crate) session_cache: Arc<dyn SessionCache>,
+}
+
+pub(crate) struct ServerCallbacks {
+    pub(crate) alpn: AlpnProtocols,
+    pub(crate) handshake_data_available: AtomicBool,
+}
+
+pub(crate) enum SideCallbacks {
+    Client(ClientCallbacks),
+    Server(ServerCallbacks),
+}
+
+pub(crate) struct CallbackState {
+    pub(crate) side: SideCallbacks,
+    shared: Mutex<Shared>,
+}
+
+impl CallbackState {
+    #[inline]
+    pub(crate) fn client(&self) -> Option<&ClientCallbacks> {
+        match &self.side {
+            SideCallbacks::Client(client) => Some(client),
+            SideCallbacks::Server(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn server(&self) -> Option<&ServerCallbacks> {
+        match &self.side {
+            SideCallbacks::Server(server) => Some(server),
+            SideCallbacks::Client(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn server_handshake_data_available(&self) -> bool {
+        self.server()
+            .is_some_and(|s| s.handshake_data_available.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn lock_shared(&self) -> Result<MutexGuard<'_, Shared>> {
+        self.shared
+            .lock()
+            .map_err(|_| Error::other("QUIC callback state mutex poisoned".into()))
+    }
+
+    #[inline]
+    fn lock_shared_transport(&self) -> StdResult<MutexGuard<'_, Shared>, TransportError> {
+        self.shared.lock().map_err(|_| TransportError {
+            code: TransportErrorCode::INTERNAL_ERROR,
+            frame: None,
+            reason: "TLS callback state poisoned".into(),
+        })
+    }
+}
+
+struct Shared {
+    alert: Option<Alert>,
     /// Whether the server rejected ECH, the one case in which BoringSSL
     /// allows asking for its retry configs.
     ech_rejected: bool,
-
-    side: Side,
-    alert: Option<TransportError>,
-    next_secrets: Option<Secrets>,
-    pub(crate) keys_updated: bool,
+    keys_updated: bool,
     read_level: Level,
     write_level: Level,
     levels: [LevelState; Level::NUM_LEVELS],
-    handshaking: bool,
 }
 
-impl SessionState {
-    pub(crate) fn new(ssl: Ssl, side: Side, version: QuicVersion) -> Result<Box<Self>> {
-        let levels = [
-            LevelState::new(version, Level::Initial, &ssl),
-            LevelState::new(version, Level::EarlyData, &ssl),
-            LevelState::new(version, Level::Handshake, &ssl),
-            LevelState::new(version, Level::Application, &ssl),
-        ];
-
-        let mut state = Box::new(Self {
-            ssl,
-            version,
-            side,
-            alert: None,
-            next_secrets: None,
-            keys_updated: false,
-            read_level: Level::Initial,
-            write_level: Level::Initial,
-            levels,
-            early_data_rejected: false,
-            ech_rejected: false,
-            handshaking: true,
-        });
-
-        // Registers this instance as ex data on the underlying Ssl in order to support
-        // BoringSSL callbacks to this instance.
-        unsafe {
-            map_result(bffi::SSL_set_ex_data(
-                state.ssl.as_ptr(),
-                *SESSION_INDEX,
-                &mut *state as *mut Self as *mut _,
-            ))?;
-        }
-
-        Ok(state)
-    }
-
+impl Shared {
     #[inline]
     fn level_state(&self, level: Level) -> &LevelState {
         &self.levels[level as usize]
@@ -96,6 +125,150 @@ impl SessionState {
     #[inline]
     fn level_state_mut(&mut self, level: Level) -> &mut LevelState {
         &mut self.levels[level as usize]
+    }
+
+    /// Callback from BoringSSL that configures the read secret and cipher suite for the given
+    /// encryption level. If an error is returned, the handshake is terminated with an error.
+    /// This function will be called at most once per encryption level.
+    #[inline]
+    fn on_set_read_secret(
+        &mut self,
+        level: Level,
+        suite: &'static CipherSuite,
+        secret: Secret,
+    ) -> Result<()> {
+        let builder = &mut self.level_state_mut(level).builder;
+        builder.set_suite(suite)?;
+        builder.set_remote_secret(secret)?;
+
+        // Advance the currently active read level.
+        self.read_level = level;
+
+        // Indicate that the next call to write_handshake should generate new keys.
+        self.keys_updated = true;
+        Ok(())
+    }
+
+    /// Callback from BoringSSL that configures the write secret and cipher suite for the given
+    /// encryption level. If an error is returned, the handshake is terminated with an error.
+    /// This function will be called at most once per encryption level.
+    #[inline]
+    fn on_set_write_secret(
+        &mut self,
+        level: Level,
+        suite: &'static CipherSuite,
+        secret: Secret,
+    ) -> Result<()> {
+        let builder = &mut self.level_state_mut(level).builder;
+        builder.set_suite(suite)?;
+        builder.set_local_secret(secret)?;
+        Ok(())
+    }
+
+    /// Callback from BoringSSL that adds handshake data to the current flight at the given
+    /// encryption level. If an error is returned, the handshake is terminated with an error.
+    #[inline]
+    fn on_add_handshake_data(&mut self, level: Level, data: &[u8]) -> Result<()> {
+        if level < self.write_level {
+            return Err(Error::other(format!(
+                "add_handshake_data for previous write level {level:?}"
+            )));
+        }
+
+        // Make sure we don't exceed the buffer capacity for the level.
+        let state = self.level_state_mut(level);
+        if state.write_buffer.len().saturating_add(data.len()) > state.write_buffer.capacity() {
+            return Err(Error::other(format!(
+                "add_handshake_data exceeded buffer capacity for level {level:?}"
+            )));
+        }
+
+        // Add the message to the level.
+        state.write_buffer.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Callback from BoringSSL called when the current flight is complete and should be
+    /// written to the transport. Note a flight may contain data at several
+    /// encryption levels.
+    #[inline]
+    fn on_flush_flight(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Callback from BoringSSL that records a fatal alert at the specified encryption level.
+    #[inline]
+    fn on_send_alert(&mut self, _: Level, alert: Alert) -> Result<()> {
+        if alert.is_ech_required() {
+            self.ech_rejected = true;
+        }
+        self.alert = Some(alert);
+        Ok(())
+    }
+}
+
+pub(crate) struct SessionState {
+    pub(crate) ssl: Ssl,
+    pub(crate) callbacks: Arc<CallbackState>,
+    pub(crate) version: QuicVersion,
+
+    /// Indicates that early data was rejected in the last call to [Self::read_handshake].
+    pub(crate) early_data_rejected: bool,
+
+    side: Side,
+    next_secrets: Option<Secrets>,
+    handshaking: bool,
+}
+
+impl SessionState {
+    pub(crate) fn new(
+        mut ssl: Ssl,
+        side: Side,
+        version: QuicVersion,
+        side_callbacks: SideCallbacks,
+    ) -> Result<Self> {
+        let levels = [
+            LevelState::new(version, Level::Initial, &ssl),
+            LevelState::new(version, Level::EarlyData, &ssl),
+            LevelState::new(version, Level::Handshake, &ssl),
+            LevelState::new(version, Level::Application, &ssl),
+        ];
+
+        let callbacks = Arc::new(CallbackState {
+            side: side_callbacks,
+            shared: Mutex::new(Shared {
+                alert: None,
+                ech_rejected: false,
+                keys_updated: false,
+                read_level: Level::Initial,
+                write_level: Level::Initial,
+                levels,
+            }),
+        });
+
+        ssl.set_ex_data(*CALLBACK_INDEX, Arc::clone(&callbacks));
+        if ssl.ex_data(*CALLBACK_INDEX).is_none() {
+            return Err(Error::ssl());
+        }
+
+        Ok(Self {
+            ssl,
+            callbacks,
+            version,
+            side,
+            next_secrets: None,
+            early_data_rejected: false,
+            handshaking: true,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn keys_updated(&self) -> bool {
+        self.callbacks
+            .shared
+            .lock()
+            .map(|shared| shared.keys_updated)
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -154,7 +327,8 @@ impl SessionState {
 
     #[inline]
     pub(crate) fn read_handshake(&mut self, plaintext: &[u8]) -> StdResult<(), TransportError> {
-        let ssl_err = self.ssl.provide_quic_data(self.read_level, plaintext);
+        let read_level = self.callbacks.lock_shared_transport()?.read_level;
+        let ssl_err = self.ssl.provide_quic_data(read_level, plaintext);
         self.check_alert()?;
         self.check_ssl_error(ssl_err)?;
 
@@ -163,69 +337,66 @@ impl SessionState {
 
     #[inline]
     pub(crate) fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<crypto::Keys> {
-        // Write all available data at the current write level. Data at the
-        // application level (the server's NewSessionTicket) waits until the
-        // 1-RTT keys have been handed to quinn: until then quinn is still in
-        // the Handshake space, would send it there, and then drop it with
-        // the Handshake keys, so the client never gets a ticket and never
-        // resumes with 0-RTT.
-        let app_keys_pending =
-            self.write_level == Level::Application && self.next_secrets.is_none();
-        let write_state = self.level_state_mut(self.write_level);
-        if !app_keys_pending && write_state.write_buffer.has_remaining() {
-            buf.extend_from_slice(&write_state.write_buffer);
-            write_state.write_buffer.clear();
-        }
-
-        // Advance to the next write level.
         let ssl_engine_write_level = self.ssl.quic_write_level();
-        let next_write_level = self.write_level.next();
-        if next_write_level != self.write_level && next_write_level <= ssl_engine_write_level {
-            self.write_level = next_write_level;
+        let next_secrets_ready = self.next_secrets.is_some();
 
-            // Indicate that we're updating the keys.
-            self.keys_updated = true;
-        }
+        let (is_app, secrets) = {
+            let Ok(mut shared) = self.callbacks.lock_shared() else {
+                return None;
+            };
 
-        let out = if self.keys_updated {
-            self.keys_updated = false;
-
-            if self.next_secrets.is_some() {
-                // Once we've returned the application secrets, stop sending key updates.
-                None
-            } else {
-                // Determine if we're transitioning to the application-level keys.
-                let is_app = self.write_level == Level::Application;
-
-                // Build the secrets.
-                let secrets = match self.level_state(self.write_level).builder.build() {
-                    Some(s) => s,
-                    None => {
-                        // Secrets are not buildable yet (likely one side of the secret is missing).
-                        // Keep keys_updated as true so that the next call to write_handshake will try again.
-                        self.keys_updated = true;
-                        return None;
-                    }
-                };
-
-                if is_app {
-                    // We've transitioned to the application level, we need to set the
-                    // next (i.e. application) secrets for use from next_1rtt_keys.
-
-                    // Copy the secrets and advance them to the next application secrets.
-                    let mut next_app_secrets = secrets;
-                    next_app_secrets.update().unwrap();
-
-                    self.next_secrets = Some(next_app_secrets);
-                }
-
-                Some(secrets.keys().unwrap())
+            // Write all available data at the current write level. Data at the
+            // application level (the server's NewSessionTicket) waits until the
+            // 1-RTT keys have been handed to quinn: until then quinn is still in
+            // the Handshake space, would send it there, and then drop it with
+            // the Handshake keys, so the client never gets a ticket and never
+            // resumes with 0-RTT.
+            let write_level = shared.write_level;
+            let app_keys_pending = write_level == Level::Application && !next_secrets_ready;
+            let write_state = shared.level_state_mut(write_level);
+            if !app_keys_pending && write_state.write_buffer.has_remaining() {
+                buf.extend_from_slice(&write_state.write_buffer);
+                write_state.write_buffer.clear();
             }
-        } else {
-            None
+
+            // Advance to the next write level.
+            let next_write_level = shared.write_level.next();
+            if next_write_level != shared.write_level && next_write_level <= ssl_engine_write_level
+            {
+                shared.write_level = next_write_level;
+                shared.keys_updated = true;
+            }
+
+            if !shared.keys_updated {
+                return None;
+            }
+            shared.keys_updated = false;
+
+            if next_secrets_ready {
+                // Once we've returned the application secrets, stop sending key updates.
+                return None;
+            }
+
+            let is_app = shared.write_level == Level::Application;
+            let Some(secrets) = shared.level_state(shared.write_level).builder.build() else {
+                // Secrets are not buildable yet (likely one side of the secret is missing).
+                // Keep keys_updated as true so that the next call to write_handshake will try again.
+                shared.keys_updated = true;
+                return None;
+            };
+
+            (is_app, secrets)
         };
 
-        out.map(|keys| keys.as_crypto().unwrap())
+        if is_app {
+            // We've transitioned to the application level, we need to set the
+            // next (i.e. application) secrets for use from next_1rtt_keys.
+            let mut next_app_secrets = secrets;
+            next_app_secrets.update().unwrap();
+            self.next_secrets = Some(next_app_secrets);
+        }
+
+        Some(secrets.keys().unwrap().as_crypto().unwrap())
     }
 
     #[inline]
@@ -240,20 +411,25 @@ impl SessionState {
 
     #[inline]
     pub(crate) fn peer_identity(&self) -> Option<Box<dyn Any>> {
-        todo!()
+        None
     }
 
     #[inline]
     pub(crate) fn early_crypto(
         &self,
     ) -> Option<(Box<dyn crypto::HeaderKey>, Box<dyn crypto::PacketKey>)> {
-        let builder = &self.level_state(Level::EarlyData).builder;
-        let version = builder.version;
-        let suite = builder.suite?;
-        let early_secret = match self.side {
-            Side::Client => builder.local_secret?,
-            Side::Server => builder.remote_secret?,
+        let (version, suite, early_secret) = {
+            let shared = self.callbacks.lock_shared().ok()?;
+            let builder = &shared.level_state(Level::EarlyData).builder;
+            let version = builder.version;
+            let suite = builder.suite?;
+            let early_secret = match self.side {
+                Side::Client => builder.local_secret?,
+                Side::Server => builder.remote_secret?,
+            };
+            (version, suite, early_secret)
         };
+
         let header_key = early_secret
             .header_key(version, suite)
             .unwrap()
@@ -306,8 +482,13 @@ impl SessionState {
 
     #[inline]
     pub(crate) fn check_alert(&self) -> StdResult<(), TransportError> {
-        if let Some(alert) = &self.alert {
-            return Err(alert.clone());
+        let (alert, ech_rejected) = {
+            let shared = self.callbacks.lock_shared_transport()?;
+            (shared.alert, shared.ech_rejected)
+        };
+        if let Some(alert) = alert {
+            let err: TransportError = alert.into();
+            return Err(self.inject_ech_retry_configs(err, ech_rejected));
         }
         Ok(())
     }
@@ -345,17 +526,22 @@ impl SessionState {
                     format!("{ssl_err}")
                 };
 
+                let ech_rejected = self.callbacks.lock_shared_transport()?.ech_rejected;
                 let mut err: TransportError = Alert::handshake_failure().into();
                 err.reason = reason;
-                Err(self.inject_ech_retry_configs(err))
+                Err(self.inject_ech_retry_configs(err, ech_rejected))
             }
         }
     }
 
-    fn inject_ech_retry_configs(&self, mut err: TransportError) -> TransportError {
+    fn inject_ech_retry_configs(
+        &self,
+        mut err: TransportError,
+        ech_rejected: bool,
+    ) -> TransportError {
         // SSL_get0_ech_retry_configs may only be called after the handshake
         // failed with SSL_R_ECH_REJECTED; otherwise BoringSSL asserts.
-        if !self.ech_rejected {
+        if !ech_rejected {
             return err;
         }
         if let Some(configs) = self.ssl.get_ech_retry_configs() {
@@ -366,210 +552,175 @@ impl SessionState {
     }
 }
 
-// BoringSSL event handlers.
-impl SessionState {
-    /// Callback from BoringSSL that configures the read secret and cipher suite for the given
-    /// encryption level. If an error is returned, the handshake is terminated with an error.
-    /// This function will be called at most once per encryption level.
-    #[inline]
-    fn on_set_read_secret(
-        &mut self,
-        level: Level,
-        suite: &'static CipherSuite,
-        secret: Secret,
-    ) -> Result<()> {
-        // Store the secret.
-        let builder = &mut self.level_state_mut(level).builder;
-        builder.set_suite(suite);
-        builder.set_remote_secret(secret);
-
-        // Advance the currently active read level.
-        self.read_level = level;
-
-        // Indicate that the next call to write_handshake should generate new keys.
-        self.keys_updated = true;
-        Ok(())
-    }
-
-    /// Callback from BoringSSL that configures the write secret and cipher suite for the given
-    /// encryption level. If an error is returned, the handshake is terminated with an error.
-    /// This function will be called at most once per encryption level.
-    #[inline]
-    fn on_set_write_secret(
-        &mut self,
-        level: Level,
-        suite: &'static CipherSuite,
-        secret: Secret,
-    ) -> Result<()> {
-        // Store the secret.
-        let builder = &mut self.level_state_mut(level).builder;
-        builder.set_suite(suite);
-        builder.set_local_secret(secret);
-        Ok(())
-    }
-
-    /// Callback from BoringSSL that adds handshake data to the current flight at the given
-    /// encryption level. If an error is returned, the handshake is terminated with an error.
-    #[inline]
-    fn on_add_handshake_data(&mut self, level: Level, data: &[u8]) -> Result<()> {
-        if level < self.write_level {
-            return Err(Error::other(format!(
-                "add_handshake_data for previous write level {level:?}"
-            )));
-        }
-
-        // Make sure we don't exceed the buffer capacity for the level.
-        let state = self.level_state_mut(level);
-        if state.write_buffer.len() + data.len() > state.write_buffer.capacity() {
-            return Err(Error::other(format!(
-                "add_handshake_data exceeded buffer capacity for level {level:?}"
-            )));
-        }
-
-        // Add the message to the level.
-        state.write_buffer.extend_from_slice(data);
-        Ok(())
-    }
-
-    /// Callback from BoringSSL called when the current flight is complete and should be
-    /// written to the transport. Note a flight may contain data at several
-    /// encryption levels.
-    #[inline]
-    fn on_flush_flight(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Callback from BoringSSL that sends a fatal alert at the specified encryption level.
-    #[inline]
-    fn on_send_alert(&mut self, _: Level, alert: Alert) -> Result<()> {
-        if alert.is_ech_required() {
-            self.ech_rejected = true;
-        }
-        let err: TransportError = alert.into();
-        self.alert = Some(self.inject_ech_retry_configs(err));
-        Ok(())
-    }
-
-    /// Callback from BoringSSL to handle (i.e. log) info events.
-    fn on_info(&self, type_: c_int, value: c_int) {
-        if type_ & bffi::SSL_CB_LOOP > 0 {
-            trace!("SSL:ACCEPT_LOOP:{}", self.ssl.state_string());
-        } else if type_ & bffi::SSL_CB_ALERT > 0 {
-            let prefix = if type_ & bffi::SSL_CB_READ > 0 {
-                "SSL:ALERT:READ:"
-            } else {
-                "SSL:ALERT:WRITE:"
-            };
-
-            if ((type_ & 0xF0) >> 8) == bffi::SSL3_AL_WARNING {
-                warn!("{}{}", prefix, self.ssl.state_string());
-            } else {
-                error!("{}{}", prefix, self.ssl.state_string());
-            }
-        } else if type_ & bffi::SSL_CB_EXIT > 0 {
-            if value == 1 {
-                trace!("SSL:ACCEPT_EXIT_OK:{}", self.ssl.state_string());
-            } else {
-                // Not necessarily an actual error. It could just require additional
-                // data from the other side.
-                trace!("SSL:ACCEPT_EXIT_FAIL:{}", self.ssl.state_string());
-            }
-        } else if type_ & bffi::SSL_CB_HANDSHAKE_START > 0 {
-            trace!("SSL:HANDSHAKE_START:{}", self.ssl.state_string());
-        } else if type_ & bffi::SSL_CB_HANDSHAKE_DONE > 0 {
-            trace!("SSL:HANDSHAKE_DONE:{}", self.ssl.state_string());
+fn on_info(state: &str, type_: c_int, value: c_int) {
+    if type_ & bffi::SSL_CB_LOOP > 0 {
+        trace!("SSL:ACCEPT_LOOP:{state}");
+    } else if type_ & bffi::SSL_CB_ALERT > 0 {
+        let prefix = if type_ & bffi::SSL_CB_READ > 0 {
+            "SSL:ALERT:READ:"
         } else {
-            warn!(
-                "SSL:unknown event type {}:{}",
-                type_,
-                self.ssl.state_string()
-            );
+            "SSL:ALERT:WRITE:"
+        };
+
+        if ((type_ & 0xF0) >> 8) == bffi::SSL3_AL_WARNING {
+            warn!("{prefix}{state}");
+        } else {
+            error!("{prefix}{state}");
         }
+    } else if type_ & bffi::SSL_CB_EXIT > 0 {
+        if value == 1 {
+            trace!("SSL:ACCEPT_EXIT_OK:{state}");
+        } else {
+            // Not necessarily an actual error. It could just require additional
+            // data from the other side.
+            trace!("SSL:ACCEPT_EXIT_FAIL:{state}");
+        }
+    } else if type_ & bffi::SSL_CB_HANDSHAKE_START > 0 {
+        trace!("SSL:HANDSHAKE_START:{state}");
+    } else if type_ & bffi::SSL_CB_HANDSHAKE_DONE > 0 {
+        trace!("SSL:HANDSHAKE_DONE:{state}");
+    } else {
+        warn!("SSL:unknown event type {type_}:{state}");
     }
 }
 
-// Raw callbacks from BoringSSL
+// Raw callbacks from BoringSSL.
 impl SessionState {
-    /// Called by the static callbacks to retrieve the instance pointer.
-    #[inline]
-    fn get_instance(ssl: *const bffi::SSL) -> &'static mut SessionState {
-        unsafe {
-            let data = bffi::SSL_get_ex_data(ssl, *SESSION_INDEX);
-            if data.is_null() {
-                panic!("BUG: SessionState instance missing")
+    pub(crate) extern "C" fn set_read_secret_callback(
+        ssl: *mut bffi::SSL,
+        level: bffi::ssl_encryption_level_t,
+        cipher: *const bffi::SSL_CIPHER,
+        secret: *const u8,
+        secret_len: usize,
+    ) -> c_int {
+        catch_unwind(AssertUnwindSafe(|| {
+            if cipher.is_null() {
+                return 0;
             }
-            &mut *(data as *mut SessionState)
-        }
+            let Some(level) = Level::from_raw(level) else {
+                return 0;
+            };
+            let Some(secret) = (unsafe { raw_slice(secret, secret_len) }) else {
+                return 0;
+            };
+            if secret.is_empty() || secret.len() > Secret::MAX_LEN {
+                return 0;
+            }
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return 0;
+            };
+            let Ok(suite) = CipherSuite::from_cipher(cipher) else {
+                return 0;
+            };
+            let secret = Secret::from(secret);
+            let res = cb
+                .lock_shared()
+                .and_then(|mut shared| shared.on_set_read_secret(level, suite, secret));
+            map_cb_result(res)
+        }))
+        .unwrap_or(0)
     }
 
-    extern "C" fn set_read_secret_callback(
+    pub(crate) extern "C" fn set_write_secret_callback(
         ssl: *mut bffi::SSL,
         level: bffi::ssl_encryption_level_t,
         cipher: *const bffi::SSL_CIPHER,
         secret: *const u8,
         secret_len: usize,
     ) -> c_int {
-        let inst = Self::get_instance(ssl);
-        let level: Level = level.into();
-        let secret = unsafe { slice::from_raw_parts(secret, secret_len) };
-        // A panic must not unwind into BoringSSL: fail the callback, and so the handshake.
-        let suite = match CipherSuite::from_cipher(cipher) {
-            Ok(suite) => suite,
-            Err(_) => return 0,
-        };
-        let secret = Secret::from(secret);
-        map_cb_result(inst.on_set_read_secret(level, suite, secret))
+        catch_unwind(AssertUnwindSafe(|| {
+            if cipher.is_null() {
+                return 0;
+            }
+            let Some(level) = Level::from_raw(level) else {
+                return 0;
+            };
+            let Some(secret) = (unsafe { raw_slice(secret, secret_len) }) else {
+                return 0;
+            };
+            if secret.is_empty() || secret.len() > Secret::MAX_LEN {
+                return 0;
+            }
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return 0;
+            };
+            let Ok(suite) = CipherSuite::from_cipher(cipher) else {
+                return 0;
+            };
+            let secret = Secret::from(secret);
+            let res = cb
+                .lock_shared()
+                .and_then(|mut shared| shared.on_set_write_secret(level, suite, secret));
+            map_cb_result(res)
+        }))
+        .unwrap_or(0)
     }
 
-    extern "C" fn set_write_secret_callback(
-        ssl: *mut bffi::SSL,
-        level: bffi::ssl_encryption_level_t,
-        cipher: *const bffi::SSL_CIPHER,
-        secret: *const u8,
-        secret_len: usize,
-    ) -> c_int {
-        let inst = Self::get_instance(ssl);
-        let level: Level = level.into();
-        let secret = unsafe { slice::from_raw_parts(secret, secret_len) };
-        // A panic must not unwind into BoringSSL: fail the callback, and so the handshake.
-        let suite = match CipherSuite::from_cipher(cipher) {
-            Ok(suite) => suite,
-            Err(_) => return 0,
-        };
-        let secret = Secret::from(secret);
-        map_cb_result(inst.on_set_write_secret(level, suite, secret))
-    }
-
-    extern "C" fn add_handshake_data_callback(
+    pub(crate) extern "C" fn add_handshake_data_callback(
         ssl: *mut bffi::SSL,
         level: bffi::ssl_encryption_level_t,
         data: *const u8,
         len: usize,
     ) -> c_int {
-        let inst = Self::get_instance(ssl);
-        let level: Level = level.into();
-        let data = unsafe { slice::from_raw_parts(data, len) };
-        map_cb_result(inst.on_add_handshake_data(level, data))
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(level) = Level::from_raw(level) else {
+                return 0;
+            };
+            let Some(data) = (unsafe { raw_slice(data, len) }) else {
+                return 0;
+            };
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return 0;
+            };
+            let res = cb
+                .lock_shared()
+                .and_then(|mut shared| shared.on_add_handshake_data(level, data));
+            map_cb_result(res)
+        }))
+        .unwrap_or(0)
     }
 
-    extern "C" fn flush_flight_callback(ssl: *mut bffi::SSL) -> c_int {
-        let inst = Self::get_instance(ssl);
-        map_cb_result(inst.on_flush_flight())
+    pub(crate) extern "C" fn flush_flight_callback(ssl: *mut bffi::SSL) -> c_int {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return 0;
+            };
+            let res = cb
+                .lock_shared()
+                .and_then(|mut shared| shared.on_flush_flight());
+            map_cb_result(res)
+        }))
+        .unwrap_or(0)
     }
 
-    extern "C" fn send_alert_callback(
+    pub(crate) extern "C" fn send_alert_callback(
         ssl: *mut bffi::SSL,
         level: bffi::ssl_encryption_level_t,
         alert: u8,
     ) -> c_int {
-        let inst = Self::get_instance(ssl);
-        let level: Level = level.into();
-        map_cb_result(inst.on_send_alert(level, Alert::from(alert)))
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(level) = Level::from_raw(level) else {
+                return 0;
+            };
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return 0;
+            };
+            let res = cb
+                .lock_shared()
+                .and_then(|mut shared| shared.on_send_alert(level, Alert::from(alert)));
+            map_cb_result(res)
+        }))
+        .unwrap_or(0)
     }
 
     pub(crate) extern "C" fn info_callback(ssl: *const bffi::SSL, type_: c_int, value: c_int) {
-        let inst = Self::get_instance(ssl);
-        inst.on_info(type_, value);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if ssl.is_null() {
+                return;
+            }
+            let state = unsafe { ssl_state_string(ssl) };
+            on_info(state, type_, value);
+        }));
     }
 }
 
@@ -587,5 +738,46 @@ impl LevelState {
             builder: SecretsBuilder::new(version),
             write_buffer: BytesMut::with_capacity(capacity),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn quic_method_callbacks_fail_closed_on_null_pointers() {
+        let level = bffi::ssl_encryption_level_t::ssl_encryption_initial;
+        assert_eq!(
+            SessionState::set_read_secret_callback(
+                ptr::null_mut(),
+                level,
+                ptr::null(),
+                ptr::null(),
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            SessionState::set_write_secret_callback(
+                ptr::null_mut(),
+                level,
+                ptr::null(),
+                ptr::null(),
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            SessionState::add_handshake_data_callback(ptr::null_mut(), level, ptr::null(), 0),
+            0
+        );
+        assert_eq!(SessionState::flush_flight_callback(ptr::null_mut()), 0);
+        assert_eq!(
+            SessionState::send_alert_callback(ptr::null_mut(), level, 0),
+            0
+        );
+        SessionState::info_callback(ptr::null(), 0, 0);
     }
 }

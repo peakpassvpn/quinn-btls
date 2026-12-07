@@ -1,7 +1,7 @@
 use crate::error::{br, br_zero_is_success, BoringResult, Error, Result};
 use btls::error::ErrorStack;
 use btls::pkey::{HasPrivate, PKey};
-use btls::ssl::{Ssl, SslContext, SslContextRef, SslSession};
+use btls::ssl::{Ssl, SslContext, SslContextRef, SslRef, SslSession};
 use btls::x509::store::X509StoreBuilderRef;
 use btls::x509::X509;
 use btls_sys as bffi;
@@ -11,6 +11,48 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fmt::{Display, Formatter};
 use std::result::Result as StdResult;
 use std::{ffi, fmt, mem, ptr, slice};
+
+/// Converts a `(ptr, len)` pair from C into a byte slice.
+///
+/// Returns `Some(&[])` when `len == 0` without requiring `ptr` to be non-null,
+/// and `None` when `len > 0` and `ptr` is null.
+#[inline]
+pub(crate) unsafe fn raw_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        Some(&[])
+    } else if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(ptr, len) })
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn ssl_state_string(ssl: *const bffi::SSL) -> &'static str {
+    if ssl.is_null() {
+        return "unknown";
+    }
+    unsafe {
+        bffi::SSL_state_string_long(ssl)
+            .as_ref()
+            .and_then(|s| CStr::from_ptr(s).to_str().ok())
+            .unwrap_or("unknown")
+    }
+}
+
+#[inline]
+pub(crate) fn peer_quic_transport_params(ssl: &SslRef) -> Option<&[u8]> {
+    let mut ptr: *const u8 = ptr::null();
+    let mut len: usize = 0;
+
+    unsafe {
+        bffi::SSL_get_peer_quic_transport_params(ssl.as_ptr(), &mut ptr, &mut len);
+        match raw_slice(ptr, len) {
+            Some([]) | None => None,
+            Some(params) => Some(params),
+        }
+    }
+}
 
 /// Provides additional methods to [SslContext] needed for QUIC.
 pub trait QuicSslContext {
@@ -39,6 +81,12 @@ pub trait QuicSslContext {
     fn set_private_key<T: HasPrivate>(&mut self, key: PKey<T>) -> BoringResult;
     fn load_private_key_from_pem_file(&mut self, path: &str) -> Result<()>;
     fn check_private_key(&self) -> BoringResult;
+    /// Returns a mutable reference to the context's certificate store.
+    ///
+    /// Do not call this method after attaching a shared [`btls::x509::store::X509Store`]
+    /// (for example via [`btls::ssl::SslContextBuilder::set_cert_store_ref`] or
+    /// [`btls::ssl::SslContextBuilder::set_cert_store`]); mutating a shared certificate
+    /// store across contexts or threads is unsound.
     fn cert_store_mut(&mut self) -> &mut X509StoreBuilderRef;
 
     fn enable_early_data(&mut self, enable: bool);
@@ -302,11 +350,7 @@ impl QuicSsl for Ssl {
     }
 
     fn state_string(&self) -> &'static str {
-        unsafe {
-            CStr::from_ptr(bffi::SSL_state_string_long(self.as_ptr()))
-                .to_str()
-                .unwrap_or("unknown")
-        }
+        unsafe { ssl_state_string(self.as_ptr()) }
     }
 
     fn set_quic_transport_params(&mut self, params: &[u8]) -> BoringResult {
@@ -320,18 +364,7 @@ impl QuicSsl for Ssl {
     }
 
     fn get_peer_quic_transport_params(&self) -> Option<&[u8]> {
-        let mut ptr: *const u8 = ptr::null();
-        let mut len: usize = 0;
-
-        unsafe {
-            bffi::SSL_get_peer_quic_transport_params(self.as_ptr(), &mut ptr, &mut len);
-
-            if len == 0 {
-                None
-            } else {
-                Some(slice::from_raw_parts(ptr, len))
-            }
-        }
+        peer_quic_transport_params(self)
     }
 
     #[inline]
@@ -476,7 +509,14 @@ impl QuicSslSession for SslSession {
     }
 
     fn copy_without_early_data(&mut self) -> SslSession {
-        unsafe { SslSession::from_ptr(bffi::SSL_SESSION_copy_without_early_data(self.as_ptr())) }
+        unsafe {
+            let ptr = bffi::SSL_SESSION_copy_without_early_data(self.as_ptr());
+            assert!(
+                !ptr.is_null(),
+                "SSL_SESSION_copy_without_early_data returned null"
+            );
+            SslSession::from_ptr(ptr)
+        }
     }
 
     fn encode<W: BufMut>(&self, out: &mut W) -> BoringResult {
@@ -488,8 +528,19 @@ impl QuicSslSession for SslSession {
                 &mut buf,
                 &mut len,
             ))?;
-            out.put_slice(slice::from_raw_parts(buf, len));
+            let ok = match raw_slice(buf, len) {
+                Some(bytes) => {
+                    if !bytes.is_empty() {
+                        out.put_slice(bytes);
+                    }
+                    true
+                }
+                None => false,
+            };
             bffi::OPENSSL_free(buf as _);
+            if !ok {
+                return Err(ErrorStack::get());
+            }
             Ok(())
         }
     }
@@ -526,17 +577,22 @@ impl Level {
             _ => Level::Application,
         }
     }
+
+    #[inline]
+    pub(crate) fn from_raw(value: bffi::ssl_encryption_level_t) -> Option<Self> {
+        match value {
+            bffi::ssl_encryption_level_t::ssl_encryption_initial => Some(Self::Initial),
+            bffi::ssl_encryption_level_t::ssl_encryption_early_data => Some(Self::EarlyData),
+            bffi::ssl_encryption_level_t::ssl_encryption_handshake => Some(Self::Handshake),
+            bffi::ssl_encryption_level_t::ssl_encryption_application => Some(Self::Application),
+            _ => None,
+        }
+    }
 }
 
 impl From<bffi::ssl_encryption_level_t> for Level {
     fn from(value: bffi::ssl_encryption_level_t) -> Self {
-        match value {
-            bffi::ssl_encryption_level_t::ssl_encryption_initial => Self::Initial,
-            bffi::ssl_encryption_level_t::ssl_encryption_early_data => Self::EarlyData,
-            bffi::ssl_encryption_level_t::ssl_encryption_handshake => Self::Handshake,
-            bffi::ssl_encryption_level_t::ssl_encryption_application => Self::Application,
-            _ => unreachable!(),
-        }
+        Self::from_raw(value).expect("unknown BoringSSL encryption level")
     }
 }
 
@@ -585,8 +641,9 @@ impl Display for SslError {
 
 #[cfg(test)]
 mod test {
-    use super::parse_ip;
+    use super::{parse_ip, raw_slice};
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::ptr;
 
     #[test]
     fn parse_ip_literals() {
@@ -596,5 +653,16 @@ mod test {
         assert_eq!(parse_ip("example.com"), None);
         assert_eq!(parse_ip("1.2.3.4.example"), None);
         assert_eq!(parse_ip("[example.com]"), None);
+    }
+
+    #[test]
+    fn raw_slice_guards_null_and_zero_length() {
+        unsafe {
+            assert_eq!(raw_slice(ptr::null(), 0), Some(&[][..]));
+            assert_eq!(raw_slice(ptr::null(), 4), None);
+            let bytes = [1u8, 2, 3];
+            assert_eq!(raw_slice(bytes.as_ptr(), 0), Some(&[][..]));
+            assert_eq!(raw_slice(bytes.as_ptr(), bytes.len()), Some(&bytes[..]));
+        }
     }
 }

@@ -1,24 +1,25 @@
 use crate::alpn::AlpnProtocols;
-use crate::bffi_ext::QuicSsl;
-use crate::error::{map_result, Result};
+use crate::bffi_ext::{raw_slice, QuicSsl};
+use crate::error::Result;
 use crate::secret::Secrets;
-use crate::session_state::{SessionState, QUIC_METHOD};
+use crate::session_state::{
+    callback_state, ServerCallbacks, SessionState, SideCallbacks, QUIC_METHOD,
+};
 use crate::version::QuicVersion;
 use crate::{retry, QuicSslContext};
 use btls::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVersion};
 use btls_sys as bffi;
 use bytes::{Bytes, BytesMut};
-use foreign_types_shared::ForeignType;
 use quinn_proto::{
     crypto, transport_parameters::TransportParameters, ConnectionId, Side, TransportError,
     TransportErrorCode,
 };
 use std::any::Any;
 use std::ffi::{c_int, c_uint, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::result::Result as StdResult;
-use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::LazyLock;
 use tracing::warn;
 
 /// Configuration for a server-side QUIC. Wraps around a BoringSSL [SslContext].
@@ -28,14 +29,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// Creates a new server configuration with an empty certificate trust store.
     pub fn new() -> Result<Self> {
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
 
         // QUIC requires TLS 1.3.
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
-
-        builder.set_default_verify_paths()?;
 
         // We build the context early, since we are not allowed to further mutate the context
         // in start_session.
@@ -47,7 +47,7 @@ impl Config {
         // By default, enable early data (used for 0-RTT).
         ctx.enable_early_data(true);
 
-        // Configure default ALPN protocols accepted by the server.QUIC requires ALPN be
+        // Configure default ALPN protocols accepted by the server. QUIC requires ALPN be
         // configured (see https://www.rfc-editor.org/rfc/rfc9001.html#section-8.1).
         ctx.set_alpn_select_cb(Some(Session::alpn_select_callback));
 
@@ -93,7 +93,7 @@ impl Config {
     ///
     /// If this method is not called, the server will default to accepting "h3".
     pub fn set_alpn(&mut self, alpn_protocols: &[Vec<u8>]) -> Result<()> {
-        self.alpn_protocols = alpn_protocols.into();
+        self.alpn_protocols = AlpnProtocols::try_from(alpn_protocols)?;
         Ok(())
     }
 }
@@ -220,15 +220,9 @@ impl crypto::Session for FailedSession {
     }
 }
 
-static SESSION_INDEX: LazyLock<c_int> = LazyLock::new(|| unsafe {
-    bffi::SSL_get_ex_new_index(0, std::ptr::null_mut(), std::ptr::null_mut(), None, None)
-});
-
 /// The [crypto::Session] implementation for BoringSSL.
 struct Session {
-    state: Box<SessionState>,
-    alpn: AlpnProtocols,
-    handshake_data_available: bool,
+    state: SessionState,
     handshake_data_sent: bool,
 }
 
@@ -253,61 +247,25 @@ impl Session {
         // not accepted for early data.
         ssl.set_quic_early_data_context(b"quinn-boring")?;
 
-        let mut session = Box::new(Self {
-            state: SessionState::new(ssl, Side::Server, version)?,
-            alpn: cfg.alpn_protocols.clone(),
-            handshake_data_available: false,
+        let state = SessionState::new(
+            ssl,
+            Side::Server,
+            version,
+            SideCallbacks::Server(ServerCallbacks {
+                alpn: cfg.alpn_protocols.clone(),
+                handshake_data_available: AtomicBool::new(false),
+            }),
+        )?;
+
+        Ok(Box::new(Self {
+            state,
             handshake_data_sent: false,
-        });
-
-        // Register the instance in SSL ex_data. This allows the static callbacks to
-        // reference the instance.
-        unsafe {
-            map_result(bffi::SSL_set_ex_data(
-                session.state.ssl.as_ptr(),
-                *SESSION_INDEX,
-                &mut *session as *mut Self as *mut _,
-            ))?;
-        }
-
-        Ok(session)
-    }
-
-    /// Server-side only callback from BoringSSL to select the ALPN protocol.
-    #[inline]
-    fn on_alpn_select<'a>(&mut self, offered: &'a [u8]) -> Result<&'a [u8]> {
-        // Indicate that we now have handshake data available.
-        self.handshake_data_available = true;
-
-        self.alpn.select(offered)
-    }
-
-    /// Server-side only callback from BoringSSL indicating that the Server Name Indication (SNI)
-    /// extension in the client hello was successfully parsed.
-    #[inline]
-    fn on_server_name(&mut self, _: *mut c_int) -> c_int {
-        // Indicate that we now have handshake data available.
-        self.handshake_data_available = true;
-
-        // SSL_TLSEXT_ERR_OK causes the server_name extension to be acked in
-        // ServerHello.
-        bffi::SSL_TLSEXT_ERR_OK
+        }))
     }
 }
 
-// Raw callbacks from BoringSSL
+// Raw callbacks from BoringSSL.
 impl Session {
-    #[inline]
-    fn get_instance(ssl: *const bffi::SSL) -> &'static mut Session {
-        unsafe {
-            let data = bffi::SSL_get_ex_data(ssl, *SESSION_INDEX);
-            if data.is_null() {
-                panic!("BUG: Session instance missing")
-            }
-            &mut *(data as *mut Session)
-        }
-    }
-
     extern "C" fn alpn_select_callback(
         ssl: *mut bffi::SSL,
         out: *mut *const u8,
@@ -316,19 +274,43 @@ impl Session {
         in_len: c_uint,
         _: *mut c_void,
     ) -> c_int {
-        let inst = Self::get_instance(ssl);
+        catch_unwind(AssertUnwindSafe(|| {
+            if out.is_null() || out_len.is_null() {
+                return bffi::SSL_TLSEXT_ERR_ALERT_FATAL;
+            }
+            let Some(protos) = (unsafe { raw_slice(in_, in_len as usize) }) else {
+                return bffi::SSL_TLSEXT_ERR_ALERT_FATAL;
+            };
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return bffi::SSL_TLSEXT_ERR_ALERT_FATAL;
+            };
+            let Some(server) = cb.server() else {
+                return bffi::SSL_TLSEXT_ERR_ALERT_FATAL;
+            };
 
-        unsafe {
-            let protos = slice::from_raw_parts(in_, in_len as _);
-            match inst.on_alpn_select(protos) {
+            // Indicate that we now have handshake data available.
+            server
+                .handshake_data_available
+                .store(true, Ordering::Release);
+
+            match server.alpn.select(protos) {
                 Ok(proto) => {
-                    *out = proto.as_ptr() as _;
-                    *out_len = proto.len() as _;
+                    let Ok(len) = u8::try_from(proto.len()) else {
+                        return bffi::SSL_TLSEXT_ERR_ALERT_FATAL;
+                    };
+                    if len == 0 {
+                        return bffi::SSL_TLSEXT_ERR_ALERT_FATAL;
+                    }
+                    unsafe {
+                        *out = proto.as_ptr();
+                        *out_len = len;
+                    }
                     bffi::SSL_TLSEXT_ERR_OK
                 }
                 Err(_) => bffi::SSL_TLSEXT_ERR_ALERT_FATAL,
             }
-        }
+        }))
+        .unwrap_or(bffi::SSL_TLSEXT_ERR_ALERT_FATAL)
     }
 
     extern "C" fn server_name_callback(
@@ -336,8 +318,35 @@ impl Session {
         out_alert: *mut c_int,
         _: *mut c_void,
     ) -> c_int {
-        let inst = Self::get_instance(ssl);
-        inst.on_server_name(out_alert)
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return Err(());
+            };
+            let Some(server) = cb.server() else {
+                return Err(());
+            };
+
+            // Indicate that we now have handshake data available.
+            server
+                .handshake_data_available
+                .store(true, Ordering::Release);
+
+            // SSL_TLSEXT_ERR_OK causes the server_name extension to be acked in
+            // ServerHello.
+            Ok(bffi::SSL_TLSEXT_ERR_OK)
+        }));
+
+        match res {
+            Ok(Ok(code)) => code,
+            Ok(Err(())) | Err(_) => {
+                if !out_alert.is_null() {
+                    unsafe {
+                        *out_alert = bffi::SSL_AD_INTERNAL_ERROR;
+                    }
+                }
+                bffi::SSL_TLSEXT_ERR_ALERT_FATAL
+            }
+        }
     }
 }
 
@@ -369,10 +378,10 @@ impl crypto::Session for Session {
     fn read_handshake(&mut self, plaintext: &[u8]) -> StdResult<bool, TransportError> {
         self.state.read_handshake(plaintext)?;
 
-        let mut keys_updated = self.state.keys_updated;
+        let mut keys_updated = self.state.keys_updated();
 
         // Only indicate that handshake data is available once.
-        if !self.handshake_data_sent && self.handshake_data_available {
+        if !self.handshake_data_sent && self.state.callbacks.server_handshake_data_available() {
             self.handshake_data_sent = true;
             keys_updated = true;
         }
@@ -410,4 +419,56 @@ fn encode_params(params: &TransportParameters) -> Bytes {
     let mut out = BytesMut::with_capacity(128);
     params.write(&mut out);
     out.freeze()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn_proto::crypto::Session as _;
+    use std::ptr;
+
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+
+    #[test]
+    fn server_session_is_send_sync_static_and_peer_identity_is_none() {
+        assert_send_sync_static::<Session>();
+        assert_send_sync_static::<FailedSession>();
+        let cfg = Arc::new(Config::new().unwrap());
+        let params = TransportParameters::read(
+            Side::Server,
+            &mut std::io::Cursor::new(&[0x04, 0x04, 0x80, 0x01, 0x00, 0x00]),
+        )
+        .unwrap();
+        let session = Session::new(cfg, QuicVersion::V1, &params).unwrap();
+        assert!(session.peer_identity().is_none());
+    }
+
+    #[test]
+    fn server_set_alpn_validates_item_lengths() {
+        let mut cfg = Config::new().unwrap();
+        assert!(cfg.set_alpn(&[vec![]]).is_err());
+        assert!(cfg.set_alpn(&[vec![b'a'; 256]]).is_err());
+        assert!(cfg.set_alpn(&[vec![b'h'], vec![b'z'; 255]]).is_ok());
+    }
+
+    #[test]
+    fn tlsext_callbacks_return_alert_fatal_on_failure() {
+        let mut out: *const u8 = ptr::null();
+        let mut out_len: u8 = 0;
+        let rc = Session::alpn_select_callback(
+            ptr::null_mut(),
+            &mut out,
+            &mut out_len,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+        );
+        assert_eq!(rc, bffi::SSL_TLSEXT_ERR_ALERT_FATAL);
+        assert_ne!(rc, bffi::SSL_TLSEXT_ERR_OK);
+
+        let mut alert: c_int = 0;
+        let rc = Session::server_name_callback(ptr::null_mut(), &mut alert, ptr::null_mut());
+        assert_eq!(rc, bffi::SSL_TLSEXT_ERR_ALERT_FATAL);
+        assert_eq!(alert, bffi::SSL_AD_INTERNAL_ERROR);
+    }
 }

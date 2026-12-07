@@ -159,34 +159,46 @@ impl SecretsBuilder {
         }
     }
 
-    pub(crate) fn set_suite(&mut self, suite: &'static CipherSuite) {
+    pub(crate) fn set_suite(&mut self, suite: &'static CipherSuite) -> Result<()> {
         if let Some(prev) = self.suite {
-            // Make sure it doesn't change once set.
-            assert_eq!(prev, suite);
-            return;
+            if prev != suite {
+                return Err(crate::Error::other(
+                    "cipher suite changed within level".into(),
+                ));
+            }
+            return Ok(());
         }
 
-        self.suite = Some(suite)
+        self.suite = Some(suite);
+        Ok(())
     }
 
-    pub(crate) fn set_remote_secret(&mut self, secret: Secret) {
+    pub(crate) fn set_remote_secret(&mut self, secret: Secret) -> Result<()> {
         if let Some(prev) = &self.remote_secret {
-            // Make sure it doesn't change once set.
-            assert_eq!(*prev, secret);
-            return;
+            if *prev != secret {
+                return Err(crate::Error::other(
+                    "remote secret changed within level".into(),
+                ));
+            }
+            return Ok(());
         }
 
-        self.remote_secret = Some(secret)
+        self.remote_secret = Some(secret);
+        Ok(())
     }
 
-    pub(crate) fn set_local_secret(&mut self, secret: Secret) {
+    pub(crate) fn set_local_secret(&mut self, secret: Secret) -> Result<()> {
         if let Some(prev) = &self.local_secret {
-            // Make sure it doesn't change once set.
-            assert_eq!(*prev, secret);
-            return;
+            if *prev != secret {
+                return Err(crate::Error::other(
+                    "local secret changed within level".into(),
+                ));
+            }
+            return Ok(());
         }
 
-        self.local_secret = Some(secret)
+        self.local_secret = Some(secret);
+        Ok(())
     }
 
     pub(crate) fn build(&self) -> Option<Secrets> {
