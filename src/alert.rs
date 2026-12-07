@@ -39,7 +39,7 @@ impl FromStr for AlertType {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Alert(u8);
 
 impl Alert {
@@ -58,8 +58,9 @@ impl Alert {
 
     pub(crate) fn get_description(&self) -> &'static str {
         unsafe {
-            CStr::from_ptr(bffi::SSL_alert_desc_string_long(self.0 as c_int))
-                .to_str()
+            bffi::SSL_alert_desc_string_long(self.0 as c_int)
+                .as_ref()
+                .and_then(|desc| CStr::from_ptr(desc).to_str().ok())
                 .unwrap_or("unknown")
         }
     }

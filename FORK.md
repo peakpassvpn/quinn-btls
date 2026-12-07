@@ -45,6 +45,20 @@ has to stay reachable.
   using it as a Rust value. AES-128 writes only part of the schedule;
   the unused words must still be initialized. This provider calls the
   native API directly, so a fix in btls's AES wrapper alone is insufficient.
+- **Explicit trust stores**: `ClientConfig::new` and `ServerConfig::new`
+  no longer implicitly load host default verification paths into their
+  `X509Store`; callers configure trusted roots or default paths
+  explicitly. `QuicSslContext::cert_store_mut` documents that shared
+  stores attached via `set_cert_store_ref` / `set_cert_store` must not
+  be mutated.
+- **Callback safety and ALPN validation**: BoringSSL `ex_data` now holds
+  a typed `Arc<CallbackState>` registered with `Ssl::new_ex_index` and
+  synchronized internally instead of aliasing `&mut` pointers into
+  boxed sessions across FFI calls. All nine `extern "C"` callbacks guard
+  against unwinding and null/zero-length raw slices while preserving
+  BoringSSL's per-callback error and `SSL_SESSION` reference-counting
+  conventions. ALPN protocol lengths are validated to `1..=255`, and
+  `peer_identity()` returns `None` instead of panicking.
 
 ## When it could go away
 

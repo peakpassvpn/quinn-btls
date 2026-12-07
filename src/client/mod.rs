@@ -1,13 +1,17 @@
 use crate::alpn::AlpnProtocols;
-use crate::bffi_ext::{parse_ip, QuicSslContext};
-use crate::error::{map_result, Result};
-use crate::session_state::{SessionState, QUIC_METHOD};
+use crate::bffi_ext::{parse_ip, peer_quic_transport_params, QuicSslContext};
+use crate::error::Result;
+use crate::session_state::{
+    callback_state, ClientCallbacks, SessionState, SideCallbacks, QUIC_METHOD,
+};
 use crate::version::QuicVersion;
 use crate::{Entry, QuicSsl, QuicSslSession, SessionCache, SimpleCache};
-use btls::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslSession, SslVersion};
+use btls::ssl::{
+    Ssl, SslContext, SslContextBuilder, SslMethod, SslRef, SslSession, SslSessionRef, SslVersion,
+};
 use btls_sys as bffi;
 use bytes::{Bytes, BytesMut};
-use foreign_types_shared::ForeignType;
+use foreign_types_shared::ForeignTypeRef;
 use quinn_proto::{
     crypto, transport_parameters::TransportParameters, ConnectError, ConnectionId, Side,
     TransportError,
@@ -15,9 +19,9 @@ use quinn_proto::{
 use std::any::Any;
 use std::ffi::c_int;
 use std::io::Cursor;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::result::Result as StdResult;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use tracing::{trace, warn};
 
 /// Configuration for a client-side QUIC. Wraps around a BoringSSL [SslContext].
@@ -32,14 +36,17 @@ pub struct Config {
 }
 
 impl Config {
+    /// Creates a new client configuration with an empty certificate trust store.
+    ///
+    /// Server verification is enabled by default; callers must populate trusted roots
+    /// (for example via [`QuicSslContext::cert_store_mut`]) or explicitly disable peer
+    /// verification via [`Self::verify_peer`].
     pub fn new() -> Result<Self> {
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
 
         // QUIC requires TLS 1.3.
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
-
-        builder.set_default_verify_paths()?;
 
         // We build the context early, since we are not allowed to further mutate the context
         // in start_session.
@@ -50,7 +57,7 @@ impl Config {
 
         // Set the default ALPN protocols offered by the client. QUIC requires ALPN be configured
         // (see <https://www.rfc-editor.org/rfc/rfc9001.html#section-8.1>).
-        ctx.set_alpn_protos(&AlpnProtocols::default().encode())?;
+        ctx.set_alpn_protos(&AlpnProtocols::default().encode()?)?;
 
         // Configure session caching.
         ctx.set_session_cache_mode(bffi::SSL_SESS_CACHE_CLIENT | bffi::SSL_SESS_CACHE_NO_INTERNAL);
@@ -120,7 +127,7 @@ impl Config {
     /// By default, the client will offer "h3".
     pub fn set_alpn(&mut self, alpn_protocols: &[Vec<u8>]) -> Result<()> {
         self.ctx
-            .set_alpn_protos(&AlpnProtocols::from(alpn_protocols).encode())?;
+            .set_alpn_protos(&AlpnProtocols::try_from(alpn_protocols)?.encode()?)?;
         Ok(())
     }
 }
@@ -138,15 +145,9 @@ impl crypto::ClientConfig for Config {
     }
 }
 
-static SESSION_INDEX: LazyLock<c_int> = LazyLock::new(|| unsafe {
-    bffi::SSL_get_ex_new_index(0, std::ptr::null_mut(), std::ptr::null_mut(), None, None)
-});
-
 /// The [crypto::Session] implementation for BoringSSL.
 struct Session {
-    state: Box<SessionState>,
-    server_name: Bytes,
-    session_cache: Arc<dyn SessionCache>,
+    state: SessionState,
     zero_rtt_peer_params: Option<TransportParameters>,
     handshake_data_available: bool,
     handshake_data_sent: bool,
@@ -224,24 +225,22 @@ impl Session {
             );
         }
 
+        let state = SessionState::new(
+            ssl,
+            Side::Client,
+            version,
+            SideCallbacks::Client(ClientCallbacks {
+                server_name: server_name_bytes,
+                session_cache,
+            }),
+        )?;
+
         let mut session = Box::new(Self {
-            state: SessionState::new(ssl, Side::Client, version)?,
-            server_name: server_name_bytes,
-            session_cache,
+            state,
             zero_rtt_peer_params,
             handshake_data_available: false,
             handshake_data_sent: false,
         });
-
-        // Register the instance in SSL ex_data. This allows the static callbacks to
-        // reference the instance.
-        unsafe {
-            map_result(bffi::SSL_set_ex_data(
-                session.state.ssl.as_ptr(),
-                *SESSION_INDEX,
-                &mut *session as *mut Self as *mut _,
-            ))?;
-        }
 
         // Start the handshake in order to emit the Client Hello on the first
         // call to write_handshake.
@@ -259,8 +258,10 @@ impl Session {
 
         self.zero_rtt_peer_params = None;
 
-        // Removed the failed cache entry.
-        self.session_cache.remove(self.server_name.clone());
+        // Remove the failed cache entry.
+        if let Some(client) = self.state.callbacks.client() {
+            client.session_cache.remove(client.server_name.clone());
+        }
 
         // Now retry advancing the handshake, this time in 1-RTT mode.
         if let Err(e) = self.state.advance_handshake() {
@@ -269,16 +270,16 @@ impl Session {
     }
 
     /// Client-side only callback from BoringSSL to allow caching of a new session.
-    fn on_new_session(&mut self, session: SslSession) {
+    fn on_new_session(client: &ClientCallbacks, session: SslSession, peer_params: Option<&[u8]>) {
         if !session.early_data_capable() {
             warn!("failed caching session: not early data capable");
             return;
         }
 
         // Get the server transport parameters.
-        let params = match self.state.ssl.get_peer_quic_transport_params() {
+        let params = match peer_params {
             Some(params) => {
-                match TransportParameters::read(Side::Client, &mut Cursor::new(&params)) {
+                match TransportParameters::read(Side::Client, &mut Cursor::new(params)) {
                     Ok(params) => params,
                     Err(e) => {
                         warn!("failed parsing server transport parameters: {:?}", e);
@@ -297,23 +298,11 @@ impl Session {
         match entry.encode() {
             Ok(value) => {
                 // Cache the session.
-                self.session_cache.put(self.server_name.clone(), value)
+                client.session_cache.put(client.server_name.clone(), value)
             }
             Err(e) => {
                 warn!("failed caching session: unable to encode entry: {:?}", e);
             }
-        }
-    }
-
-    /// Called by the static callbacks to retrieve the instance pointer.
-    #[inline]
-    fn get_instance(ssl: *const bffi::SSL) -> &'static mut Session {
-        unsafe {
-            let data = bffi::SSL_get_ex_data(ssl, *SESSION_INDEX);
-            if data.is_null() {
-                panic!("BUG: Session instance missing")
-            }
-            &mut *(data as *mut Session)
         }
     }
 
@@ -322,12 +311,25 @@ impl Session {
         ssl: *mut bffi::SSL,
         session: *mut bffi::SSL_SESSION,
     ) -> c_int {
-        let inst = Self::get_instance(ssl);
-        let session = unsafe { SslSession::from_ptr(session) };
-        inst.on_new_session(session);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if ssl.is_null() || session.is_null() {
+                return;
+            }
+            let Some(cb) = (unsafe { callback_state(ssl) }) else {
+                return;
+            };
+            let Some(client) = cb.client() else {
+                return;
+            };
+            let owned_session = unsafe { SslSessionRef::from_ptr(session) }.to_owned();
+            let ssl_ref = unsafe { SslRef::from_ptr(ssl) };
+            let peer_params = peer_quic_transport_params(ssl_ref);
+            Self::on_new_session(client, owned_session, peer_params);
+        }));
 
-        // Return 1 to indicate we've taken ownership of the session.
-        1
+        // Always return 0 so BoringSSL frees its own reference; `to_owned()`
+        // incremented the reference count for `owned_session`.
+        0
     }
 }
 
@@ -363,7 +365,7 @@ impl crypto::Session for Session {
             self.on_zero_rtt_rejected();
         }
 
-        let mut keys_updated = self.state.keys_updated;
+        let mut keys_updated = self.state.keys_updated();
 
         // Only indicate that handshake data is available once.
         // On the client side there is no ALPN callback, so we need to manually check
@@ -421,4 +423,42 @@ fn encode_params(params: &TransportParameters) -> Bytes {
     let mut out = BytesMut::with_capacity(128);
     params.write(&mut out);
     out.freeze()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn_proto::crypto::Session as _;
+    use std::ptr;
+
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+
+    #[test]
+    fn client_session_is_send_sync_static_and_peer_identity_is_none() {
+        assert_send_sync_static::<Session>();
+        let cfg = Arc::new(Config::new().unwrap());
+        let params = TransportParameters::read(
+            Side::Server,
+            &mut Cursor::new(&[0x04, 0x04, 0x80, 0x01, 0x00, 0x00]),
+        )
+        .unwrap();
+        let session = Session::new(cfg, QuicVersion::V1, "example.com", &params).unwrap();
+        assert!(session.peer_identity().is_none());
+    }
+
+    #[test]
+    fn client_set_alpn_validates_item_lengths() {
+        let mut cfg = Config::new().unwrap();
+        assert!(cfg.set_alpn(&[vec![]]).is_err());
+        assert!(cfg.set_alpn(&[vec![b'a'; 256]]).is_err());
+        assert!(cfg.set_alpn(&[vec![b'h'], vec![b'z'; 255]]).is_ok());
+    }
+
+    #[test]
+    fn new_session_callback_returns_zero_on_null() {
+        assert_eq!(
+            Session::new_session_callback(ptr::null_mut(), ptr::null_mut()),
+            0
+        );
+    }
 }
